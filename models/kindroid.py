@@ -117,8 +117,13 @@ class MTKDCILF(BaseLearner):
         assert self._teacher_mode in ('both','prev_segmented') and self._lambda_mode in ('adaptive','fixed')
         assert self.args['gap_selection'] in ('hard','random') and self._lambda_fixed==0.5
         assert self._clf_loss=='ib_focal' and self.args['finetune_new_weight']==1.0
-        self._gap_cache=(FrozenCache(self._network,self.train_loader,self.args['gap_cache'])
-                         if self._cur_task>0 else None)
+        self._gap_cache = None
+        if self._cur_task > 0:
+            if self.args.get("engine_profile") == "augmentation":
+                from utils.replay_aug import ReplayViews
+                self._gap_cache = ReplayViews(self, self.train_loader)
+            else:
+                self._gap_cache = FrozenCache(self._network, self.train_loader, self.args['gap_cache'])
         try:
             self._train(self.train_loader, self.test_loader)
         finally:
@@ -224,6 +229,8 @@ class MTKDCILF(BaseLearner):
             track.finish(rec,self.args)
             if self._gap_cache and self._gap_cache.use_views:
                 rec['view_verified_cumulative']=self._gap_cache.verified
+            if self._gap_cache and self.args.get("engine_profile") == "augmentation":
+                rec['replay_aug'] = self._gap_cache.last
             self._epoch_records.append(rec)
             logging.info('EPOCH_METRICS %s', json.dumps(rec, allow_nan=False))
 

@@ -4,7 +4,7 @@ import copy
 import json
 from pathlib import Path
 
-from utils.controls import OPTIONS, apply_control
+from utils.controls import AUGMENTATION, OPTIONS, PAIRING, apply_control
 from utils.inputs import INDEX, ROOT, dataset_key, prepare
 
 
@@ -14,14 +14,15 @@ def setup_parser():
                         help="JSON file in exps/ (default: kindroid.json)")
     parser.add_argument("--dataset", help="amd, vs or years (defaults to the JSON setting)")
     parser.add_argument("--seed", type=int, nargs="+", help="One or more training seeds, e.g. 1993 1994 1995")
-    parser.add_argument("--data-root", help="Directory containing image folders or archives")
+    parser.add_argument("--data-root", help="Image directory or a published ZIP path, including either VirusShareImg part")
     parser.add_argument("--output-root", help="Results and input cache directory (default: ./runs)")
     parser.add_argument("--device", help="Visible GPU index, or cpu for a local test")
-    parser.add_argument("--control", choices=OPTIONS, help="Optional control from the main paper")
+    parser.add_argument("--control", choices=OPTIONS, help="Optional control from the paper or supplement")
     parser.add_argument("--smoke", action="store_true", help="Test four short stages on 36 AMD images")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--dry-run", action="store_true", help="Print settings without reading images or training")
-    checks.add_argument("--verify-only", action="store_true", help="Verify images and splits without training")
+    checks.add_argument("--verify-only", action="store_true", help="Verify one dataset without training or writing a cache")
+    checks.add_argument("--verify-all", action="store_true", help="Verify AMD, VirusShareImg and VirusShareYearsImg together")
     return parser
 
 
@@ -36,8 +37,10 @@ def plan(options):
     method = "kindroid" if model in ("kindroid", "mtkdcilf") else model
     if method not in ("kindroid", "replay", "icarl", "bic", "foster"):
         raise ValueError(f"Unknown model: {model}")
-    if options.smoke and (options.dataset or options.control or options.seed):
-        raise ValueError("--smoke uses the separate AMD test split and seed 1993. Omit --dataset, --control and --seed.")
+    if options.smoke and (options.dataset or options.seed):
+        raise ValueError("--smoke uses the separate AMD test split and seed 1993. Omit --dataset and --seed.")
+    if options.smoke and options.control and options.control not in PAIRING + AUGMENTATION:
+        raise ValueError("The short test covers the five methods and the paired fine-tuning controls.")
     key = "smoke" if options.smoke else dataset_key(options.dataset or base["dataset"])
     spec = INDEX[key]
     for field in ("dataset", "temporal_claim", "manifest", "class_order_file"):
@@ -57,6 +60,9 @@ def plan(options):
     if options.smoke:
         base.update(batch_size=4, num_workers=0, torch_num_threads=4, latency_repeats=3,
                     latency_warmup=1, purpose="real_image_integration_smoke_not_paper_results")
+        if options.control in AUGMENTATION:
+            # The replay view cache reproduces a worker's random flip sequence.
+            base["num_workers"] = 1
         for stage in ("init_epochs", "epochs", "bias_epochs", "boosting_epochs",
                       "compression_epochs", "prune_epochs"):
             base[stage] = 1
@@ -86,7 +92,14 @@ def main(argv=None):
             print(json.dumps(runs, indent=2))
             return
         output = Path(runs[0]["output_root"]).expanduser().resolve()
-        verified = prepare(key, Path(runs[0]["data_root"]), output)
+        source = Path(runs[0]["data_root"])
+        if options.verify_all:
+            if options.smoke or options.dataset or options.control:
+                raise ValueError("Use --verify-all without --dataset, --smoke or --control.")
+            for dataset in ("amd", "vs", "years"):
+                prepare(dataset, source, output, verify_only=True)
+            return
+        verified = prepare(key, source, output, verify_only=options.verify_only)
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     if options.verify_only:

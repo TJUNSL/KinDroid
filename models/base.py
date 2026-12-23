@@ -244,7 +244,11 @@ class BaseLearner:
                 selected = list(range(len(data)))
             else:
                 selected = self._exemplar_indices(vectors, mean, m, label)
-            padding = self._padding_indices(len(data), m, vectors, mean, label)
+            if self.args.get("oversample") == "group_balanced":
+                from utils.replay_aug import group_padding
+                padding = group_padding(data, data_manager.sample_metadata, m)
+            else:
+                padding = self._padding_indices(len(data), m, vectors, mean, label)
             used = selected + padding
             self._store_class(data_manager, data[used], np.full(len(used), label), label, vectors[used])
             self._exemplar_log.append(dict(cls=label, avail=len(data), kept=len(selected), dup=len(padding)))
