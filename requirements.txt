@@ -1,0 +1,8 @@
+# Python 3.10 to 3.12. Install a compatible torch/torchvision pair for your accelerator.
+torch>=2.2.1,<3
+torchvision>=0.17.1,<1
+numpy>=1.26.3,<2
+scipy>=1.11.4,<2
+Pillow>=10.2.0
+psutil>=5.9.8
+tqdm>=4.66.4

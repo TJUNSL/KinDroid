@@ -200,7 +200,9 @@ class ResNet(nn.Module):
         self.base_width = width_per_group
         
         assert args is not None, "you should pass args to resnet"
-        if 'cifar' in args["dataset"]:
+        # [FIX-12] dataset 名大小写不敏感（原实现 'iamd' in 'iAMD' 为 False，导致 conv1 未创建）
+        _ds = str(args["dataset"]).lower()
+        if 'cifar' in _ds:
             if args["model_name"] == "memo":
                 self.conv1 = nn.Sequential(
                     nn.Conv2d(3, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False),
@@ -213,7 +215,7 @@ class ResNet(nn.Module):
                     nn.Conv2d(3, self.inplanes, kernel_size=3, stride=1, padding=1, bias=False),                       
                     nn.BatchNorm2d(self.inplanes), 
                     nn.ReLU(inplace=True))
-        elif 'imagenet' in args["dataset"]:
+        elif 'imagenet' in _ds:
             if args["init_cls"] == args["increment"]:
                 self.conv1 = nn.Sequential(
                     nn.Conv2d(3, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False),
@@ -228,7 +230,7 @@ class ResNet(nn.Module):
                     nn.ReLU(inplace=True),
                     nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
                 )
-        if 'iamd' in args["dataset"]:
+        if 'iamd' in _ds:
             self.conv1 = nn.Sequential(
                 nn.Conv2d(1, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False),
                 nn.BatchNorm2d(self.inplanes),
@@ -236,21 +238,21 @@ class ResNet(nn.Module):
                 nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
             )
 
-        if 'idrebin' in args["dataset"]:
+        if 'idrebin' in _ds:
             self.conv1 = nn.Sequential(
                 nn.Conv2d(1, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False),
                 nn.BatchNorm2d(self.inplanes),
                 nn.ReLU(inplace=True),
                 nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
             )
-        if 'ivirusshare' in args["dataset"]:
+        if 'ivirusshare' in _ds:
             self.conv1 = nn.Sequential(
                 nn.Conv2d(1, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False),
                 nn.BatchNorm2d(self.inplanes),
                 nn.ReLU(inplace=True),
                 nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
             )
-        if 'ivirusshareyear' in args["dataset"]:
+        if 'ivirusshareyear' in _ds:
             self.conv1 = nn.Sequential(
                 nn.Conv2d(1, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False),
                 nn.BatchNorm2d(self.inplanes),
@@ -258,6 +260,13 @@ class ResNet(nn.Module):
                 nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
             )
 
+        # [FIX-12b] 明确报错，避免数据集名拼错时在 forward 里才炸出
+        # AttributeError: 'ResNet' object has no attribute 'conv1'
+        if not hasattr(self, "conv1"):
+            raise ValueError(
+                "unknown dataset '{}': no conv1 branch matched; expected one of "
+                "cifar / imagenet / iamd / idrebin / ivirusshare / ivirusshareyear".format(
+                    args["dataset"]))
 
         self.layer1 = self._make_layer(block, 64, layers[0])
         self.layer2 = self._make_layer(block, 128, layers[1], stride=2,

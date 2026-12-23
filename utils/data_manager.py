@@ -3,15 +3,30 @@ import numpy as np
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
-from utils.data import iCIFAR10, iCIFAR100, iImageNet100, iImageNet1000,iAMD,iVirusShareImg,iVirusShareYearsImg
+from utils.data import iCIFAR10, iCIFAR100, iImageNet100, iImageNet1000,iAMD,iDrebin,iVirusshare,iVirusshareYear
 from tqdm import tqdm
 from collections import Counter
 import random 
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+from utils.inputs import image_path
 class DataManager(object):
-    def __init__(self, dataset_name, shuffle, seed, init_cls, increment):
+    def __init__(self, dataset_name, shuffle, seed, init_cls, increment,
+                 order_mode=None, args=None):
         self.dataset_name = dataset_name
         self.init_cls = init_cls
-        self._setup_data(dataset_name, shuffle, seed)
+        self.args = args or {}
+        self.sample_metadata = {}
+        self.excluded_training_groups = set()
+        self.kshot_support = {}
+        # [FIX-2] keep the seed so that per-class subsampling is reproducible
+        self.seed = seed
+        self._setup_data(dataset_name, shuffle, seed, order_mode)
+        if init_cls <= 0 or increment <= 0:
+            raise ValueError('init_cls and increment must be positive')
         assert init_cls <= len(self._class_order), "No enough classes."  
         self._increments = [init_cls]
         while sum(self._increments) + increment < len(self._class_order):
@@ -34,8 +49,16 @@ class DataManager(object):
         return len(self._class_order)
 
     def get_dataset(
-        self, indices, source, mode, appendent=None, ret_data=False, m_rate=None
+        self, indices, source, mode, appendent=None, ret_data=False, m_rate=None,
+        max_per_class=None,
     ):
+        """Return a DummyDataset.
+
+        [FIX-2] ``max_per_class`` caps the number of *new-class* samples used
+        per class (the replay/exemplar part passed via ``appendent`` is left
+        untouched).  It implements the sample-size sweep K in {1,2,5,10,20,50}
+        used to delimit the scarce-sample / few-shot boundary (RQ on limits).
+        """
         if source == "train":
             x, y = self._train_data, self._train_targets
         elif source == "test":
@@ -68,6 +91,12 @@ class DataManager(object):
                 class_data, class_targets = self._select_rmm(
                     x, y, low_range=idx, high_range=idx + 1, m_rate=m_rate
                 )
+            # [FIX-2] deterministic per-class cap (K-shot sweep)
+            if source == 'train' and max_per_class is not None and idx >= self.init_cls and len(class_data) > int(max_per_class):
+                k = int(max_per_class)
+                rng = np.random.RandomState(int(self.seed) + int(idx))
+                pick = rng.choice(len(class_data), k, replace=False)
+                class_data, class_targets = class_data[pick], class_targets[pick]
             data.append(class_data)
             targets.append(class_targets)
 
@@ -76,7 +105,10 @@ class DataManager(object):
             data.append(appendent_data)
             targets.append(appendent_targets)
 
-        data, targets = np.concatenate(data), np.concatenate(targets)
+        data = np.concatenate(data) if data else np.array([], dtype=str)
+        targets = np.concatenate(targets).astype(np.int64) if targets else np.array([], dtype=np.int64)
+        if source == 'train':
+            self._assert_training_access(data, targets)
 
         if ret_data:
             return data, targets, DummyDataset(data, targets, trsf, self.use_path)
@@ -85,6 +117,8 @@ class DataManager(object):
 
         
     def get_finetune_dataset(self,known_classes,total_classes,source,mode,appendent,type="ratio"):
+        if self.sample_metadata:
+            raise RuntimeError('Legacy finetune sampler is disabled; use the audited manifest training pool')
         if source == 'train':
             x, y = self._train_data, self._train_targets
         elif source == 'test':
@@ -132,6 +166,8 @@ class DataManager(object):
     def get_dataset_with_split(
         self, indices, source, mode, appendent=None, val_samples_per_class=0
     ):
+        if self.sample_metadata:
+            raise RuntimeError('Legacy random validation split is disabled; BiC uses permanent group holdouts')
         if source == "train":
             x, y = self._train_data, self._train_targets
         elif source == "test":
@@ -185,7 +221,12 @@ class DataManager(object):
             train_data, train_targets, trsf, self.use_path
         ), DummyDataset(val_data, val_targets, trsf, self.use_path)
 
-    def _setup_data(self, dataset_name, shuffle,seed):
+    def _setup_data(self, dataset_name, shuffle, seed, order_mode=None):
+        if self.args.get('manifest'):
+            self._setup_manifest(dataset_name, seed)
+            return
+        if dataset_name.lower() in ('iamd', 'ivirusshare', 'ivirusshareyear'):
+            raise ValueError('The release requires an explicit audited manifest and frozen class_order_file')
         idata = _get_idata(dataset_name)
         idata.download_data()
 
@@ -206,36 +247,48 @@ class DataManager(object):
             np.random.seed(seed)
             order = np.random.permutation(len(order)).tolist()
         else:
-            # for iAMD  and iVirusShareImg dataset
-            # class_counts = Counter(self._train_targets)
-            # print("the class_counts is ",class_counts)
-            # cls_num_list = [count for _, count in sorted(class_counts.items())]
-            # sorted_indices = sorted(range(len(cls_num_list)), key=lambda k: cls_num_list[k], reverse=True) 
-            # print("the cls_num_list is",cls_num_list)
-            # print("the sorted_indices is",sorted_indices)
-            # base_order = sorted_indices[:self.init_cls]
-            # print("the base_order is",base_order)
-            # incremental_order = sorted_indices[self.init_cls:]
-            # random.seed(seed)
-            # random.shuffle(incremental_order)
-            # print("the incremental_order is",incremental_order)
-
-            # order = base_order + incremental_order
-
-
-            # for iVirusShareYearsImg dataset
+            # ------------------------------------------------------------------
+            # [FIX-8] 两类排序都被保留下来，并按数据集选择。
+            #
+            # 论文的 AMD / VirusShareImg 实验实际使用的是 "count" 分支（base =
+            # 样本数最多的 init_cls 个家族），而 VirusShareYearsImg 使用
+            # "temporal" 分支（类别索引即年份顺序，base = 前 40 个）。
+            # 发布版代码里 "count" 分支被整段注释掉，只剩 "temporal"，直接用
+            # 它重跑会让 base 家族变成字母序前 60/25 个，结果与论文不可比。
+            # 已用历史日志逐项核对：两种分支都能复现当时打印的 base_order。
+            # ------------------------------------------------------------------
             class_counts = Counter(self._train_targets)
-            print("the class_counts is ",class_counts)
+            print("the class_counts is ", class_counts)
             cls_num_list = [count for _, count in sorted(class_counts.items())]
-            print("the cls_num_list is ",cls_num_list)
-            order = [i for i in range(len(np.unique(self._train_targets)))]
-            print("the init order is:",order)
-            base_order = order[:self.init_cls]
-            print("the base_order is",base_order)
-            incremental_order = order[self.init_cls:]
+            print("the cls_num_list is ", cls_num_list)
+            n_cls = len(np.unique(self._train_targets))
+
+            order_mode = order_mode or getattr(idata, "order_mode", "count")
+            if order_mode == "temporal":
+                order = list(range(n_cls))
+                print("the init order is:", order)
+                base_order = order[: self.init_cls]
+                incremental_order = order[self.init_cls:]
+            elif order_mode == "count":
+                sorted_indices = sorted(
+                    range(len(cls_num_list)), key=lambda k: cls_num_list[k], reverse=True
+                )
+                print("the sorted_indices is", sorted_indices)
+                base_order = sorted_indices[: self.init_cls]
+                incremental_order = sorted_indices[self.init_cls:]
+            elif order_mode == "random":
+                order = list(range(n_cls))
+                rng = random.Random(seed)
+                rng.shuffle(order)
+                base_order = order[: self.init_cls]
+                incremental_order = order[self.init_cls:]
+            else:
+                raise ValueError("Unknown class_order_mode {}.".format(order_mode))
+
+            print("the base_order is", base_order)
             random.seed(seed)
             random.shuffle(incremental_order)
-            print("the incremental_order is",incremental_order)
+            print("the incremental_order is", incremental_order)
             order = base_order + incremental_order
 
         self._class_order = order
@@ -246,6 +299,109 @@ class DataManager(object):
             self._train_targets, self._class_order
         )
         self._test_targets = _map_new_class_index(self._test_targets, self._class_order)
+
+    def _setup_manifest(self, dataset_name, seed):
+        root = Path(self.args.get('data_root') or os.environ.get('KINDROID_DATA_ROOT') or
+                    os.environ.get('KD_DATA_ROOT') or '../data').expanduser()
+        if not root.is_absolute():
+            root = Path(__file__).resolve().parents[1] / root
+        root = root.resolve()
+        self.data_root = root
+        manifest = Path(self.args['manifest'])
+        if not manifest.is_absolute(): manifest = root / manifest
+        order_file = Path(self.args['class_order_file'])
+        if not order_file.is_absolute(): order_file = root / order_file
+        self.manifest_path, self.order_path = manifest, order_file
+        with manifest.open(encoding='utf-8-sig', newline='') as f:
+            rows = list(csv.DictReader(f, delimiter='\t'))
+        order_obj = json.loads(order_file.read_text(encoding='utf-8-sig'))
+        names = order_obj['class_order'] if isinstance(order_obj, dict) else order_obj
+        if len(names) != len(set(names)) or set(names) != {r['family'] for r in rows}:
+            raise ValueError('Frozen class order does not match manifest families')
+        if not rows or {r['split'] for r in rows} - {'train','test'}:
+            raise ValueError('Active manifest must contain train/test only')
+        self.class_names = list(names)
+        alphabetical = sorted(names)
+        self._class_order = [alphabetical.index(n) for n in names]
+        mapping = {n:i for i,n in enumerate(names)}
+        self.use_path = True
+        self._train_trsf = [transforms.Grayscale(1), transforms.RandomHorizontalFlip(), transforms.Resize((256,256))]
+        self._test_trsf = [transforms.Grayscale(1), transforms.Resize((256,256))]
+        norm = {'iamd':(0.199,0.178), 'ivirusshare':(0.2474,0.1804), 'ivirusshareyear':(0.2499,0.1823)}[dataset_name.lower()]
+        self._common_trsf = [transforms.ToTensor(), transforms.Normalize([norm[0]],[norm[1]])]
+        group_splits = {}
+        data = {'train':[], 'test':[]};targets = {'train':[], 'test':[]}
+        for row in rows:
+            path = image_path(root, row['path']).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError('Missing or escaping manifest image: '+str(path))
+            if str(path) in self.sample_metadata:
+                raise ValueError('Duplicate path in active manifest')
+            group = row['group_id']
+            if group in group_splits and group_splits[group] != row['split']:
+                raise ValueError('Content group spans train and test')
+            group_splits[group] = row['split']
+            self.sample_metadata[str(path)] = dict(row)
+            data[row['split']].append(str(path));targets[row['split']].append(mapping[row['family']])
+        self._train_data = np.array(data['train'])
+        self._test_data = np.array(data['test'])
+        self._train_targets = np.array(targets['train'], dtype=np.int64)
+        self._test_targets = np.array(targets['test'], dtype=np.int64)
+        # Same ranked groups across K: K=1 is a strict subset of K=5 for each seed.
+        cap = self.args.get('max_train_per_class')
+        if cap is not None:
+            cap = int(cap)
+            if cap <= 0: raise ValueError('K must be positive')
+            kept = []
+            for label, family in enumerate(names):
+                indices = np.flatnonzero(self._train_targets == label).tolist()
+                if label < self.init_cls:
+                    kept.extend(indices);continue
+                groups = {}
+                for i in indices:
+                    group = self.sample_metadata[str(self._train_data[i])]['group_id']
+                    groups.setdefault(group,[]).append(i)
+                ranked = sorted(groups, key=lambda g:hashlib.sha256(f'{seed}/{family}/{g}'.encode()).hexdigest())
+                selected = [min(groups[g], key=lambda i:self.sample_metadata[str(self._train_data[i])]['sample_id']) for g in ranked[:cap]]
+                kept.extend(selected)
+                self.kshot_support[family] = {'requested':cap,'actual':len(selected),'available_groups':len(groups),
+                                             'sample_ids':[self.sample_metadata[str(self._train_data[i])]['sample_id'] for i in selected]}
+            self._train_data = self._train_data[kept];self._train_targets = self._train_targets[kept]
+        self._allowed_training_paths = dict(zip(map(str,self._train_data),map(int,self._train_targets)))
+        self._initial_allowed_training_paths = dict(self._allowed_training_paths)
+        logging.info('Frozen order: %s', names)
+        logging.info('Manifest %s; train=%d test=%d', manifest, len(self._train_data),len(self._test_data))
+
+    def exclude_training_groups(self, group_ids):
+        self.excluded_training_groups.update(group_ids)
+        keep = np.array([self.sample_metadata[str(p)]['group_id'] not in self.excluded_training_groups for p in self._train_data], dtype=bool)
+        self._train_data = self._train_data[keep]
+        self._train_targets = self._train_targets[keep]
+        self._allowed_training_paths = dict(zip(map(str,self._train_data),map(int,self._train_targets)))
+
+    def _assert_training_access(self, data, targets):
+        if not self.sample_metadata:
+            return
+        for path, target in zip(data, targets):
+            expected = self._allowed_training_paths.get(str(path))
+            if expected is None or expected != int(target):
+                raise ValueError('Sample or label outside allowed training budget: '+str(path))
+
+    def make_dataset(self, data, targets, mode='test', role='validation'):
+        if mode not in ('train','test'):
+            raise ValueError('Unknown mode '+str(mode))
+        if mode == 'train':
+            self._assert_training_access(data, targets)
+        elif role == 'validation' and self.sample_metadata:
+            for path,target in zip(data,targets):
+                if (self._initial_allowed_training_paths.get(str(path)) != int(target) or
+                    self.sample_metadata[str(path)]['group_id'] not in self.excluded_training_groups):
+                    raise ValueError('Validation must use a reserved group from the allowed training budget')
+        ts = self._train_trsf if mode=='train' else self._test_trsf
+        ds = DummyDataset(np.asarray(data), np.asarray(targets,dtype=np.int64),
+                          transforms.Compose([*ts,*self._common_trsf]), self.use_path)
+        ds.role = role
+        return ds
 
     def _select(self, x, y, low_range, high_range):
         idxes = np.where(np.logical_and(y >= low_range, y < high_range))[0]
@@ -272,8 +428,11 @@ class DataManager(object):
         return x[new_idxes], y[new_idxes]
 
     def getlen(self, index):
+        # [FIX-11] 原实现 np.sum(np.where(y == index)) 返回的是"满足条件的
+        # 下标之和"，不是样本数。FOSTER 用它构造 cls_num_list 并据此计算
+        # 类平衡权重，结果权重几乎退化为均匀，等于削弱了基线。
         y = self._train_targets
-        return np.sum(np.where(y == index))
+        return int(np.sum(y == index))
 
 
 class DummyDataset(Dataset):
@@ -322,10 +481,12 @@ def _get_idata(dataset_name):
         return iImageNet100()
     elif name == "iamd":
         return iAMD()
+    elif name == "idrebin":
+        return iDrebin()
     elif name =="ivirusshare":
-        return iVirusShareImg()
+        return iVirusshare()
     elif name =="ivirusshareyear":
-        return iVirusShareYearsImg()
+        return iVirusshareYear()
     else:
         raise NotImplementedError("Unknown dataset {}.".format(dataset_name))
 

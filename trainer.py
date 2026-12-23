@@ -1,129 +1,94 @@
-import sys
-import logging
+"""Isolated, version-bound runs with final-model evaluation."""
 import copy
+import logging
+import random
+import sys
+import traceback
+import numpy as np
 import torch
-from utils import factory
 from utils.data_manager import DataManager
-from utils.toolkit import count_parameters
-import os
-
 
 def train(args):
-    seed_list = copy.deepcopy(args["seed"])
-    device = copy.deepcopy(args["device"])
+    seeds = args.get('seed', [1993])
+    if isinstance(seeds, int):
+        seeds = [seeds]
+    for seed in seeds:
+        settings = copy.deepcopy(args)
+        settings['seed'] = int(seed)
+        if len(seeds) > 1:
+            settings['run_id'] = '{}_s{}'.format(args.get('run_id', args.get('prefix', 'run')), seed)
+        _train(settings)
 
-    for seed in seed_list:
-        args["seed"] = seed
-        args["device"] = device
-        _train(args)
-
-
-def _train(args):
-
-    init_cls = 0 if args ["init_cls"] == args["increment"] else args["init_cls"]
-    logs_name = "logs/{}/{}/{}/{}".format(args["model_name"],args["dataset"], init_cls, args['increment'])
-    
-    if not os.path.exists(logs_name):
-        os.makedirs(logs_name)
-
-    logfilename = "logs/{}/{}/{}/{}/{}_{}_{}".format(
-        args["model_name"],
-        args["dataset"],
-        init_cls,
-        args["increment"],
-        args["prefix"],
-        args["seed"],
-        args["convnet_type"],
-    )
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(filename)s] => %(message)s",
-        handlers=[
-            logging.FileHandler(filename=logfilename + ".log"),
-            logging.StreamHandler(sys.stdout),
-        ],
-    )
-
-    _set_random()
-    _set_device(args)
-    print_args(args)
-    data_manager = DataManager(
-        args["dataset"],
-        args["shuffle"],
-        args["seed"],
-        args["init_cls"],
-        args["increment"],
-    )
-    model = factory.get_model(args["model_name"], args)
-
-
-    cnn_curve, nme_curve = {"top1": [], "top5": []}, {"top1": [], "top5": []}
-    for task in range(data_manager.nb_tasks):
-        logging.info("All params: {}".format(count_parameters(model._network)))
-        logging.info(
-            "Trainable params: {}".format(count_parameters(model._network, True))
-        )
-        model.incremental_train(data_manager)
-        cnn_accy, nme_accy = model.eval_task()
-        model.after_task()
-
-        if nme_accy is not None:
-            logging.info("CNN: {}".format(cnn_accy["grouped"]))
-            logging.info("NME: {}".format(nme_accy["grouped"]))
-
-            cnn_curve["top1"].append(cnn_accy["top1"])
-            cnn_curve["top5"].append(cnn_accy["top5"])
-
-            nme_curve["top1"].append(nme_accy["top1"])
-            nme_curve["top5"].append(nme_accy["top5"])
-
-            logging.info("CNN top1 curve: {}".format(cnn_curve["top1"]))
-            logging.info("CNN top5 curve: {}".format(cnn_curve["top5"]))
-            logging.info("NME top1 curve: {}".format(nme_curve["top1"]))
-            logging.info("NME top5 curve: {}\n".format(nme_curve["top5"]))
-
-            print('Average Accuracy (CNN):', sum(cnn_curve["top1"])/len(cnn_curve["top1"]))
-            print('Average Accuracy (NME):', sum(nme_curve["top1"])/len(nme_curve["top1"]))
-
-            logging.info("Average Accuracy (CNN): {}".format(sum(cnn_curve["top1"])/len(cnn_curve["top1"])))
-            logging.info("Average Accuracy (NME): {}".format(sum(nme_curve["top1"])/len(nme_curve["top1"])))
-        else:
-            logging.info("No NME accuracy.")
-            logging.info("CNN: {}".format(cnn_accy["grouped"]))
-
-            cnn_curve["top1"].append(cnn_accy["top1"])
-            cnn_curve["top5"].append(cnn_accy["top5"])
-
-            logging.info("CNN top1 curve: {}".format(cnn_curve["top1"]))
-            logging.info("CNN top5 curve: {}\n".format(cnn_curve["top5"]))
-
-            print('Average Accuracy (CNN):', sum(cnn_curve["top1"])/len(cnn_curve["top1"]))
-            logging.info("Average Accuracy (CNN): {}".format(sum(cnn_curve["top1"])/len(cnn_curve["top1"])))
-
-    
 def _set_device(args):
-    device_type = args["device"]
-    gpus = []
+    devices = args.get('device', ['0'])
+    if not isinstance(devices, list):
+        devices = [devices]
+    if len(devices) != 1:
+        raise ValueError('Select one visible device per process.')
+    value = str(devices[0])
+    if value in ('cpu', '-1'):
+        device = torch.device('cpu')
+    else:
+        device = torch.device(value if value.startswith('cuda:') else 'cuda:' + value)
+        if not torch.cuda.is_available():
+            raise RuntimeError('CUDA requested but unavailable; --device cpu is for CPU validation.')
+        torch.cuda.set_device(device)
+    args['device'] = [device]
 
-    for device in device_type:
-        if device_type == -1:
-            device = torch.device("cpu")
-        else:
-            device = torch.device("cuda:{}".format(device))
-
-        gpus.append(device)
-
-    args["device"] = gpus
-
-
-def _set_random():
-    torch.manual_seed(1)
-    torch.cuda.manual_seed(1)
-    torch.cuda.manual_seed_all(1)
+def _set_random(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-
-def print_args(args):
-    for key, value in args.items():
-        logging.info("{}: {}".format(key, value))
+def _train(args):
+    if args['model_name'] == 'foster':
+        from utils.foster_reporting import RunReporter, ResourceMonitor
+    else:
+        from utils.run_reporting import RunReporter, ResourceMonitor
+    reporter = RunReporter(args)
+    if reporter.already_complete:
+        print('Verified completed run:', reporter.run_id)
+        return
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+        handler.close()
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', handlers=[
+        logging.FileHandler(reporter.attempt_dir / 'training.log', mode='w', encoding='utf-8'),
+        logging.StreamHandler(sys.stdout)])
+    try:
+        _set_random(args['seed'])
+        _set_device(args)
+        torch.set_num_threads(int(args.get('torch_num_threads', 4)))
+        args['run_dir'] = str(reporter.attempt_dir)
+        args['logfilename'] = str(reporter.attempt_dir)
+        args['stage_callback'] = reporter.capture_intermediate
+        manager = DataManager(args['dataset'], args.get('shuffle', False), args['seed'],
+                              args['init_cls'], args['increment'],
+                              order_mode=args.get('class_order_mode'), args=args)
+        reporter.attach(manager, args['device'][0])
+        from utils import factory
+        learner = factory.get_model(args['model_name'], args)
+        for task in range(manager.nb_tasks):
+            logging.info('TASK_START task=%d/%d run_id=%s', task, manager.nb_tasks - 1, reporter.run_id)
+            with ResourceMonitor(args['device'][0]) as resource:
+                learner.incremental_train(manager)
+            stage_resource = resource.result()
+            profiles = [p for p in getattr(learner, '_phase_profiles', []) if p.get('task') == task]
+            for key in ('cuda_peak_allocated_bytes', 'cuda_peak_reserved_bytes'):
+                phase_key = key.replace('cuda_', 'gpu_')
+                stage_resource[key] = max([stage_resource.get(key, 0)] + [int(p.get(phase_key, p.get(key, 0))) for p in profiles])
+            reporter.capture_final(learner, task, stage_resource)
+            with ResourceMonitor(args['device'][0]) as teacher_copy_resource:
+                learner.after_task()
+            reporter.save_after_task(task, teacher_copy_resource.result())
+            logging.info('TASK_COMPLETE task=%d', task)
+        reporter.complete()
+        logging.info('RUN_DONE run_id=%s tasks=%d', reporter.run_id, manager.nb_tasks)
+    except BaseException:
+        reporter.fail(traceback.format_exc())
+        logging.exception('RUN_FAILED run_id=%s', reporter.run_id)
+        raise

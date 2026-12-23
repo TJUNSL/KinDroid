@@ -1,4 +1,5 @@
 import logging
+import time
 import numpy as np
 from tqdm import tqdm
 import torch
@@ -9,7 +10,7 @@ from torch.utils.data import DataLoader
 from models.base import BaseLearner
 from utils.inc_net import FOSTERNet
 from utils.toolkit import count_parameters, target2onehot, tensor2numpy
-
+from collections import Counter
 # Please refer to https://github.com/G-U-N/ECCV22-FOSTER for the full source code to reproduce foster.
 
 EPSILON = 1e-8
@@ -21,14 +22,15 @@ class FOSTER(BaseLearner):
         self.args = args
         self._network = FOSTERNet(args, False)
         self._snet = None
-        self.beta1 = args["beta1"]
-        self.beta2 = args["beta2"]
+        self.author_protocol = args.get("foster_protocol") == "author_default_evaluation_and_rehearsal"
+        self.beta1 = args.get("beta1",0.96)
+        self.beta2 = args.get("beta2",0.97)
         self.per_cls_weights = None
-        self.is_teacher_wa = args["is_teacher_wa"]
-        self.is_student_wa = args["is_student_wa"]
-        self.lambda_okd = args["lambda_okd"]
-        self.wa_value = args["wa_value"]
-        self.oofc = args["oofc"].lower()
+        self.is_teacher_wa = args.get("is_teacher_wa",False)
+        self.is_student_wa = args.get("is_student_wa",False)
+        self.lambda_okd = args.get("lambda_okd",1.0)
+        self.wa_value = args.get("wa_value",1.0)
+        self.oofc = args.get("oofc","az").lower()
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -70,7 +72,7 @@ class FOSTER(BaseLearner):
             batch_size=self.args["batch_size"],
             shuffle=True,
             num_workers=self.args["num_workers"],
-            pin_memory=True,
+            pin_memory=str(self._device).startswith("cuda"),
         )
         test_dataset = data_manager.get_dataset(
             np.arange(0, self._total_classes), source="test", mode="test"
@@ -81,7 +83,23 @@ class FOSTER(BaseLearner):
             shuffle=False,
             num_workers=self.args["num_workers"],
         )
-       
+        class_counts = Counter(train_dataset.labels)
+        self.cls_num_list = [class_counts.get(c, 0) for c in range(self._total_classes)]
+        if min(self.cls_num_list) < 1:
+            raise ValueError("FOSTER balanced losses require rehearsal support for every seen class")
+        max_val = max(self.cls_num_list)
+        min_val = min(self.cls_num_list)
+        self.imbalancefactor = max_val / min_val
+        if self._cur_task == 0:
+            logging.info("the init train dataset is {} ,the imbalancefactor is:{:.3f} ".format(sum(self.cls_num_list),(self.imbalancefactor)))
+
+        else:
+            logging.info("the task {} train dataset is: {},the imbalancefactor is:{:.3f} ".format((self._cur_task),sum(self.cls_num_list),(self.imbalancefactor)))
+            self.incremental_dataset = self.cls_num_list[self._known_classes:]
+            logging.info("the incremental dataset is: {}".format(sum(self.incremental_dataset)))
+            for i in range(len(self.incremental_dataset)):
+                logging.info(f"the incremental class {i + self._known_classes} has {self.incremental_dataset[i]} number samples.")
+
         if len(self._multiple_gpus) > 1:
             self._network = nn.DataParallel(self._network, self._multiple_gpus)
         self._train(self.train_loader, self.test_loader)
@@ -112,19 +130,21 @@ class FOSTER(BaseLearner):
             self._init_train(train_loader, test_loader, optimizer, scheduler)
         else:
 
-            cls_num_list = [self.samples_old_class] * self._known_classes + [
-                self.samples_new_class(i)
-                for i in range(self._known_classes, self._total_classes)
-            ]
+            cls_num_list = self.cls_num_list
+            if self.author_protocol:
+                cls_num_list = [self.samples_old_class] * self._known_classes + self.cls_num_list[self._known_classes:]
+            self.loss_support = list(cls_num_list)
+            beta1 = self.beta1[self._cur_task - 1] if isinstance(self.beta1, list) else self.beta1
 
-            effective_num = 1.0 - np.power(self.beta1, cls_num_list)
-            per_cls_weights = (1.0 - self.beta1) / np.array(effective_num)
+            effective_num = 1.0 - np.power(beta1, cls_num_list)
+            per_cls_weights = (1.0 - beta1) / np.array(effective_num)
             per_cls_weights = (
                 per_cls_weights / np.sum(per_cls_weights) * len(cls_num_list)
             )
 
             logging.info("per cls weights : {}".format(per_cls_weights))
             self.per_cls_weights = torch.FloatTensor(per_cls_weights).to(self._device)
+            self.boosting_weights = self.per_cls_weights.cpu().tolist()
 
             optimizer = optim.SGD(
                 filter(lambda p: p.requires_grad, self._network.parameters()),
@@ -140,7 +160,7 @@ class FOSTER(BaseLearner):
                     if i == 0:
                         p.data[
                             self._known_classes :, : self._network_module_ptr.out_dim
-                        ] = torch.tensor(0.0)
+                        ] = 0.0
             elif self.oofc != "ft":
                 assert 0, "not implemented"
             self._feature_boosting(train_loader, test_loader, optimizer, scheduler)
@@ -153,10 +173,6 @@ class FOSTER(BaseLearner):
             else:
                 logging.info("do not weight align teacher!")
 
-            cls_num_list = [self.samples_old_class] * self._known_classes + [
-                self.samples_new_class(i)
-                for i in range(self._known_classes, self._total_classes)
-            ]
             effective_num = 1.0 - np.power(self.beta2, cls_num_list)
             per_cls_weights = (1.0 - self.beta2) / np.array(effective_num)
             per_cls_weights = (
@@ -169,6 +185,8 @@ class FOSTER(BaseLearner):
     def _init_train(self, train_loader, test_loader, optimizer, scheduler):
         prog_bar = tqdm(range(self.args["init_epochs"]))
         for _, epoch in enumerate(prog_bar):
+            started = time.perf_counter()
+            actual_lr = optimizer.param_groups[0]["lr"]
             self.train()
             losses = 0.0
             correct, total = 0, 0
@@ -185,10 +203,11 @@ class FOSTER(BaseLearner):
                 _, preds = torch.max(logits, dim=1)
                 correct += preds.eq(targets.expand_as(preds)).cpu().sum()
                 total += len(targets)
+            self._record_epoch("initial", epoch+1, actual_lr, {"total":losses/len(train_loader)}, seconds=time.perf_counter()-started)
             scheduler.step()
             train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
             
-            if epoch % 5 == 0:
+            if self.args.get("diagnostic_epoch_eval", False) and epoch % 5 == 0:
                 test_acc = self._compute_accuracy(self._network, test_loader)
                 info = "Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}, Test_accy {:.2f}".format(
                     self._cur_task,
@@ -214,6 +233,8 @@ class FOSTER(BaseLearner):
     def _feature_boosting(self, train_loader, test_loader, optimizer, scheduler):
         prog_bar = tqdm(range(self.args["boosting_epochs"]))
         for _, epoch in enumerate(prog_bar):
+            started = time.perf_counter()
+            actual_lr = optimizer.param_groups[0]["lr"]
             self.train()
             losses = 0.0
             losses_clf = 0.0
@@ -244,22 +265,24 @@ class FOSTER(BaseLearner):
                             p.grad.data[
                                 self._known_classes :,
                                 : self._network_module_ptr.out_dim,
-                            ] = torch.tensor(0.0)
+                            ] = 0.0
                 elif self.oofc != "ft":
                     assert 0, "not implemented"
                 optimizer.step()
                 losses += loss.item()
                 losses_fe += loss_fe.item()
                 losses_clf += loss_clf.item()
-                losses_kd += (
-                    self._known_classes / self._total_classes
-                ) * loss_kd.item()
+                losses_kd += loss_kd.item()
                 _, preds = torch.max(logits, dim=1)
                 correct += preds.eq(targets.expand_as(preds)).cpu().sum()
                 total += len(targets)
+            self._record_epoch("boosting", epoch+1, actual_lr,
+                               {"total":losses/len(train_loader), "ce":losses_clf/len(train_loader),
+                                "feature_ce":losses_fe/len(train_loader), "kd":losses_kd/len(train_loader)},
+                               seconds=time.perf_counter()-started)
             scheduler.step()
             train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            if epoch % 5 == 0:
+            if self.args.get("diagnostic_epoch_eval", False) and epoch % 5 == 0:
                 test_acc = self._compute_accuracy(self._network, test_loader)
                 info = "Task {}, Epoch {}/{} => Loss {:.3f}, Loss_clf {:.3f}, Loss_fe {:.3f}, Loss_kd {:.3f}, Train_accy {:.2f}, Test_accy {:.2f}".format(
                     self._cur_task,
@@ -285,8 +308,6 @@ class FOSTER(BaseLearner):
                 )
             prog_bar.set_description(info)
             logging.info(info)
-       
-
     def _feature_compression(self, train_loader, test_loader):
         self._snet = FOSTERNet(self.args, False)
         self._snet.update_fc(self._total_classes)
@@ -312,6 +333,8 @@ class FOSTER(BaseLearner):
         self._network.eval()
         prog_bar = tqdm(range(self.args["compression_epochs"]))
         for _, epoch in enumerate(prog_bar):
+            started = time.perf_counter()
+            actual_lr = optimizer.param_groups[0]["lr"]
             self._snet.train()
             losses = 0.0
             correct, total = 0, 0
@@ -336,9 +359,10 @@ class FOSTER(BaseLearner):
                 _, preds = torch.max(dark_logits[: targets.shape[0]], dim=1)
                 correct += preds.eq(targets.expand_as(preds)).cpu().sum()
                 total += len(targets)
+            self._record_epoch("compression", epoch+1, actual_lr, {"total":losses/len(train_loader)}, seconds=time.perf_counter()-started)
             scheduler.step()
             train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            if epoch % 5 == 0:
+            if self.args.get("diagnostic_epoch_eval", False) and epoch % 5 == 0:
                 test_acc = self._compute_accuracy(self._snet, test_loader)
                 info = "SNet: Task {}, Epoch {}/{} => Loss {:.3f},  Train_accy {:.2f}, Test_accy {:.2f}".format(
                     self._cur_task,
@@ -370,22 +394,12 @@ class FOSTER(BaseLearner):
             logging.info("do not weight align student!")
 
         self._snet.eval()
-        y_pred, y_true = [], []
-        for _, (_, inputs, targets) in enumerate(test_loader):
-            inputs = inputs.to(self._device, non_blocking=True)
-            with torch.no_grad():
-                outputs = self._snet(inputs)["logits"]
-            predicts = torch.topk(
-                outputs, k=self.topk, dim=1, largest=True, sorted=True
-            )[1]
-            y_pred.append(predicts.cpu().numpy())
-            y_true.append(targets.cpu().numpy())
-        y_pred = np.concatenate(y_pred)
-        y_true = np.concatenate(y_true)
-        cnn_accy = self._evaluate(y_pred, y_true)
-        logging.info("darknet eval: ")
-        logging.info("CNN top1 curve: {}".format(cnn_accy["top1"]))
-        logging.info("CNN top5 curve: {}".format(cnn_accy["top5"]))
+        # In the authors' loop the expanded network stays active through herding
+        # and the primary stage evaluation. incremental_train restores _snet for
+        # the next stage. The earlier KinDroid protocol uses _snet immediately.
+        if not self.author_protocol:
+            self._network = self._snet
+            self._network_module_ptr = self._network
 
     @property
     def samples_old_class(self):

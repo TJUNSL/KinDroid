@@ -1,0 +1,6 @@
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.gz binary
+*.png binary
+resources/splits/*.json -text whitespace=cr-at-eol

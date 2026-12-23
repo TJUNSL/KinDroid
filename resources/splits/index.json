@@ -1,0 +1,67 @@
+{
+    "amd": {
+        "dataset": "iamd",
+        "init_cls": 25,
+        "increment": 1,
+        "memory_size": 2000,
+        "temporal_claim": "none",
+        "manifest": "manifests/AMD_legacy.tsv",
+        "class_order_file": "orders/AMD.json",
+        "archive": "AMD.zip",
+        "manifest_sha256": "67a284da08e239fc25ec817a1ac0cfdc9b96698fbe45270d33a57189801ba627",
+        "order_sha256": "7e67610da094aaca962593bcf638d5b3044e67e0f801916870fe1e16d17d9fcd",
+        "rows": 21523,
+        "new_archives": [
+            "KinDroid-AMD-01.zip"
+        ]
+    },
+    "vs": {
+        "dataset": "ivirusshare",
+        "init_cls": 60,
+        "increment": 6,
+        "memory_size": 4000,
+        "temporal_claim": "none",
+        "manifest": "manifests/Virusshare_legacy.tsv",
+        "class_order_file": "orders/Virusshare.json",
+        "archive": "Virusshare.zip",
+        "manifest_sha256": "f663767a15757af17abe8438cb8697561c6e841224c57de43b874a558102083e",
+        "order_sha256": "b74167ad2ee3d4d8385bc7fdb1413c5548dc1329618413571e3ed64b3c44f1ba",
+        "rows": 54136,
+        "new_archives": [
+            "KinDroid-VirusShareImg-01.zip",
+            "KinDroid-VirusShareImg-02.zip"
+        ]
+    },
+    "years": {
+        "dataset": "ivirusshareyear",
+        "init_cls": 40,
+        "increment": 1,
+        "memory_size": 2000,
+        "temporal_claim": "local_batch_labels_not_verified_temporal_holdout",
+        "manifest": "manifests/virusshareyear_legacy.tsv",
+        "class_order_file": "orders/virusshareyear.json",
+        "archive": "Virusshareyear.zip",
+        "manifest_sha256": "fd0af7b7e96a3a249c83f598dac81cccf049f5234d209213c8addc8a79eaac09",
+        "order_sha256": "258885f18627d8eb5e826a0be3d41ad35553134c51f950230466c4064a610f63",
+        "rows": 30635,
+        "new_archives": [
+            "KinDroid-VirusShareYearsImg-01.zip"
+        ]
+    },
+    "smoke": {
+        "dataset": "iamd",
+        "init_cls": 3,
+        "increment": 1,
+        "memory_size": 120,
+        "temporal_claim": "none",
+        "manifest": "smoke/manifest.tsv",
+        "class_order_file": "smoke/order.json",
+        "archive": "AMD.zip",
+        "manifest_sha256": "81076d43f6459b01398c07ec83a30a40b2a1162a220221b94d0e6a27a05b3481",
+        "order_sha256": "729ff879cc97953ef840a8032ec9fdff431fb40494cba3079ac89498370508d5",
+        "rows": 36,
+        "new_archives": [
+            "KinDroid-Smoke-01.zip"
+        ]
+    }
+}

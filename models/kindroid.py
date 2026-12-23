@@ -1,580 +1,365 @@
+"""KinDroid reference and controlled teacher/lambda/pruning ablations.
+
+Reference: IB-Focal classification, class-ratio outer weighting, disjoint KD,
+and no T^2 scaling. Final evaluation is owned by trainer.py; preprune uses
+args['stage_callback'](learner, loader, 'preprune').
+"""
+import json
 import logging
+import math
+import threading
+import time
+from contextlib import contextmanager
 import numpy as np
-from tqdm import tqdm
+import psutil
 import torch
-from torch import nn
-from torch import optim
+from torch import nn, optim
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
-from models.base import BaseLearner
-from utils.inc_net import KINDROIDNet
-from utils.toolkit import count_parameters, target2onehot, tensor2numpy
-from collections import Counter
-from utils.loss import IB_FocalLoss
 import torch.nn.utils.prune as prune
-from sklearn.metrics import confusion_matrix,precision_score,recall_score,f1_score
-import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
-import seaborn as sns
+from models.base import BaseLearner
+from utils.inc_net import MTKDCILFNet
+from utils.loss import IB_FocalLoss
+from utils.gap_training import Tracker,restore_initial
+from utils.view_cache import FixedViewCache as FrozenCache
 
 
-
-EPSILON = 1e-8
-
-
-class KINDROIDNet(BaseLearner):
+class MTKDCILF(BaseLearner):
     def __init__(self, args):
         super().__init__(args)
-        self.args = args
-        self._network = KINDROIDNet(args, False)
+        if len(self._multiple_gpus) != 1:
+            raise ValueError('Use one device per run; parallelise independent runs.')
+        self._network = MTKDCILFNet(args, False)
         self._basenet = None
-        self.oofc = args["oofc"].lower()
-        self.cls_num_list = None
-        self._init_classes = args["init_cls"]
-        self.lamda = None
+        self._network_module_ptr = self._network
+        self.oofc = str(args.get('oofc', 'ft')).lower()
+        if self.oofc not in ('ft', 'az'):
+            raise ValueError('oofc must be ft or az')
+        self._init_classes = int(args['init_cls'])
+        self._lambda_mode = str(args.get('lambda_mode', 'adaptive')).lower()
+        self._lambda_fixed = float(args.get('lambda_fixed', 0.5))
+        self._lambda_kappa = float(args.get('lambda_kappa', math.log(2)))
+        if self._lambda_mode not in ('adaptive', 'fixed', 'exp'):
+            raise ValueError('Only prespecified adaptive/fixed/exp schedules are supported')
+        if not 0 <= self._lambda_fixed <= 1 or self._lambda_kappa < 0:
+            raise ValueError('Invalid lambda parameter')
+        self._teacher_mode = str(args.get('teacher_mode', 'both')).lower()
+        if self._teacher_mode not in ('both', 'base_only', 'prev_only', 'none', 'prev_segmented'):
+            raise ValueError('Unknown teacher_mode: ' + self._teacher_mode)
+        self._kd_t2 = bool(args.get('kd_t2', False))
+        if float(args.get('T', 2)) <= 0:
+            raise ValueError('Temperature must be positive')
+        self._ce_weight_mode = str(args.get('ce_weight_mode', 'class_ratio')).lower()
+        self._clf_loss = str(args.get('clf_loss', 'ib_focal')).lower()
+        if self._ce_weight_mode not in ('class_ratio', 'equal'):
+            raise ValueError('Unknown ce_weight_mode')
+        if self._clf_loss not in ('ib_focal', 'weighted_ce', 'ce'):
+            raise ValueError('Unknown clf_loss')
+        self._prune = bool(args.get('prune', True))
+        self._prune_amount = float(args.get('prune_amount', 0.2))
+        self._prune_epochs = int(args.get('prune_epochs', 80))
+        self._prune_retrain = bool(args.get('prune_retrain', True))
+        self._prune_scope = str(args.get('prune_scope', 'new')).lower()
+        if not 0 <= self._prune_amount < 1 or self._prune_scope not in ('new', 'all'):
+            raise ValueError('Invalid pruning specification')
+        for key in ('init_epochs', 'boosting_epochs'):
+            if int(args[key]) < 1:
+                raise ValueError(key + ' must be positive')
+        self._max_train_per_class = args.get('max_train_per_class')
         self.beta = 0.99
-        self.imbalancefactor = None
+        self.lamda = None
         self.per_cls_weights = None
-
-
+        self._lambda_trace = []
+        self._phase_profiles = []
+        self._epoch_records = []
+        self._prune_records = []
 
     def after_task(self):
         self._known_classes = self._total_classes
-        logging.info("Exemplar size: {}".format(self.exemplar_size))
+        logging.info('Exemplar size: %d', self.exemplar_size)
 
     def incremental_train(self, data_manager):
         self.data_manager = data_manager
         self._cur_task += 1
-        
-        
-
-        self._total_classes = self._known_classes + data_manager.get_task_size(
-            self._cur_task
-        )
+        self._total_classes = self._known_classes + data_manager.get_task_size(self._cur_task)
         self._network.update_fc(self._total_classes)
-        
-        logging.info(
-            "Learning on {}-{}".format(self._known_classes, self._total_classes)
-        )
-
-        if self._cur_task > 0:
-            for i in range(self._cur_task):
-                for p in self._network.convnets[i].parameters():
-                    p.requires_grad = False
-            
-
-        logging.info("All params: {}".format(count_parameters(self._network)))
-        logging.info(
-            "Trainable params: {}".format(count_parameters(self._network, True))
-        )
-
+        # Frozen old extractors and oldfc jointly implement the previous teacher.
+        for convnet in self._network.convnets[:-1]:
+            convnet.requires_grad_(False)
+        if self._network.oldfc is not None:
+            self._network.oldfc.requires_grad_(False)
+        self._network.to(self._device)
+        if self._basenet is not None:
+            self._basenet.to(self._device).eval()
+        # DataManager persists the allowed subset across training and rehearsal.
+        cap = self._max_train_per_class if self._cur_task > 0 else None
         train_dataset = data_manager.get_dataset(
-            np.arange(self._known_classes, self._total_classes),
-            source="train",
-            mode="train",
-            appendent=self._get_memory(),
-        )
-
-        class_counts = Counter(train_dataset.labels)
-        self.cls_num_list = [count for _, count in sorted(class_counts.items())]
-
-        max_val = max(self.cls_num_list)
-        min_val = min(self.cls_num_list)
-        self.imbalancefactor = max_val / min_val 
-
-
-        if self._cur_task == 0:
-            logging.info("the init train dataset is {} ,the imbalancefactor is:{:.3f} ".format(sum(self.cls_num_list),(self.imbalancefactor)))
-                   
-        else:
-            logging.info("the task {} train dataset is: {},the imbalancefactor is:{:.3f} ".format((self._cur_task),sum(self.cls_num_list),(self.imbalancefactor)))
-            self.incremental_dataset = self.cls_num_list[self._known_classes:]
-            logging.info("the incremental dataset is: {}".format(sum(self.incremental_dataset)))
-            for i in range(len(self.incremental_dataset)):
-                logging.info(f"the incremental class {i + self._known_classes} has {self.incremental_dataset[i]} number samples.")
-            
-        self.train_loader = DataLoader(
-            train_dataset,
-            batch_size=self.args["batch_size"],
-            shuffle=True,
-            num_workers=self.args["num_workers"],
-            pin_memory=True,
-        )
+            np.arange(self._known_classes, self._total_classes), source='train',
+            mode='train', appendent=self._get_memory(), max_per_class=cap)
+        counts = np.bincount(np.asarray(train_dataset.labels, dtype=int), minlength=self._total_classes)
+        if len(train_dataset) == 0 or (counts <= 0).any():
+            raise ValueError('Every seen class must have training/replay support')
+        self.cls_num_list = counts.tolist()
+        weights = (1.0 - self.beta) / (1.0 - np.power(self.beta, counts))
+        weights = weights / weights.sum() * len(weights)
+        self.per_cls_weights = torch.as_tensor(weights, dtype=torch.float32, device=self._device)
+        logging.info('Task %d classes %d..%d counts=%s imbalance=%.3f', self._cur_task,
+                     self._known_classes, self._total_classes, self.cls_num_list,
+                     float(counts.max() / counts.min()))
+        loader_args = dict(batch_size=int(self.args['batch_size']),
+                           num_workers=int(self.args.get('num_workers', 0)),
+                           pin_memory=torch.device(self._device).type == 'cuda')
+        self.train_loader = DataLoader(train_dataset, shuffle=True, **loader_args)
         test_dataset = data_manager.get_dataset(
-            np.arange(0, self._total_classes), source="test", mode="test"
-        )
-        self.test_loader = DataLoader(
-            test_dataset,
-            batch_size=self.args["batch_size"],
-            shuffle=False,
-            num_workers=self.args["num_workers"],
-        )
-
-        if len(self._multiple_gpus) > 1:
-            self._network = nn.DataParallel(self._network, self._multiple_gpus)
-        self._train(self.train_loader, self.test_loader)
-        self.build_rehearsal_memory(data_manager, self.samples_per_class)
-        if len(self._multiple_gpus) > 1:
-            self._network = self._network.module
+            np.arange(self._total_classes), source='test', mode='test')
+        self.test_loader = DataLoader(test_dataset, shuffle=False, **loader_args)
+        assert self._prune_scope=='new' and self.args['gap_mode']=='new_only'
+        assert self._teacher_mode in ('both','prev_segmented') and self._lambda_mode in ('adaptive','fixed')
+        assert self.args['gap_selection'] in ('hard','random') and self._lambda_fixed==0.5
+        assert self._clf_loss=='ib_focal' and self.args['finetune_new_weight']==1.0
+        self._gap_cache=(FrozenCache(self._network,self.train_loader,self.args['gap_cache'])
+                         if self._cur_task>0 else None)
+        try:
+            self._train(self.train_loader, self.test_loader)
+        finally:
+            self._gap_cache=None
+        with self._profile_phase('exemplar_construction'):
+            self.build_rehearsal_memory(data_manager, self.samples_per_class)
 
     def train(self):
         self._network.train()
-        if len(self._multiple_gpus) > 1:
-            self._network_module_ptr = self._network.module
-        else:
-            self._network_module_ptr = self._network
-        self._network_module_ptr.convnets[-1].train()
-        
-        if self._cur_task >= 1:
-            for i in range(self._cur_task):
-                self._network_module_ptr.convnets[i].eval()
+        self._network_module_ptr = self._network
+        for convnet in self._network.convnets[:-1]:
+            convnet.eval()
+        if self._network.oldfc is not None:
+            self._network.oldfc.eval()
+        if self._basenet is not None:
+            self._basenet.eval()
 
     def _train(self, train_loader, test_loader):
-        self._network.to(self._device)
-        if hasattr(self._network, "module"):
-            self._network_module_ptr = self._network.module
-        if self._cur_task == 0:
-            optimizer = optim.SGD(
-                filter(lambda p: p.requires_grad, self._network.parameters()),
-                momentum=0.9,
-                lr=self.args["init_lr"],
-                weight_decay=self.args["init_weight_decay"],
-            )
-            scheduler = optim.lr_scheduler.CosineAnnealingLR(
-                optimizer=optimizer, T_max=self.args["init_epochs"]
-            )
-
-            self._init_train(train_loader, test_loader, optimizer, scheduler)
-            self._basenet = self._network.copy().freeze()
-        else:
-            optimizer = optim.SGD(
-                filter(lambda p: p.requires_grad, self._network.parameters()),
-                lr=self.args["lr"],
-                momentum=0.9,
-                weight_decay=self.args["weight_decay"],
-            )
-            scheduler = optim.lr_scheduler.CosineAnnealingLR(
-                optimizer=optimizer, T_max=self.args["boosting_epochs"]
-            )
-            if self.oofc == "az":
-                for i, p in enumerate(self._network_module_ptr.fc.parameters()):
-                    if i == 0:
-                        p.data[
-                            self._known_classes :, : self._network_module_ptr.out_dim
-                        ] = torch.tensor(0.0)
-            elif self.oofc != "ft":
-                assert 0, "not implemented"
-            self._basenet.to(self._device)
-            self._update_representation(train_loader, test_loader, optimizer, scheduler)
-            self._prune_network(train_loader, test_loader, optimizer, scheduler)
-          
-            
-     
-
-    def _init_train(self, train_loader, test_loader, optimizer, scheduler):
-        prog_bar = tqdm(range(self.args["init_epochs"]))
-
-        for _, epoch in enumerate(prog_bar):
-            self.train()
-            losses = 0.0
-            correct, total = 0, 0
-
-            for i, (_, inputs, targets) in enumerate(train_loader):
-                inputs, targets = inputs.to(
-                    self._device, non_blocking=True
-                ), targets.to(self._device, non_blocking=True)
-                
-                outputs = self._network(inputs)
-                logits,features = outputs["logits"],outputs["IB_features"].detach()
-                effective_num = 1.0 - np.power(self.beta, self.cls_num_list)
-                self.per_cls_weights = (1.0 - self.beta) / np.array(effective_num)
-                self.per_cls_weights = self.per_cls_weights / np.sum(self.per_cls_weights) * len(self.cls_num_list)
-                self.per_cls_weights = torch.FloatTensor(self.per_cls_weights).to(self._device)
-                criterion_ib = IB_FocalLoss(weight=self.per_cls_weights, alpha=1000, gamma=1).to(self._device)
-                loss = criterion_ib(logits,targets,features,self._total_classes)
-                # 如果你的显卡是RTX X0XX系列，可以使用下面的代码来自动混合精度训练
-                # If your graphics card is RTX X0XX series, you can use the following code to automatically perform mixed precision training
-                # logits = self._network(inputs)["logits"]
-                # loss = F.cross_entropy(logits, targets)
-                losses += loss.item()
-                _, preds = torch.max(logits, dim=1)
-                total += len(targets)
-
-                correct += preds.eq(targets.expand_as(preds)).cpu().sum()
-                optimizer.zero_grad()
-
-                loss.backward()
-                optimizer.step()
-            scheduler.step()
-            train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            
-            if epoch % 5 == 0:
-                test_acc = self._compute_accuracy(self._network, test_loader)
-                info = "Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}, Test_accy {:.2f}".format(
-                    self._cur_task,
-                    epoch + 1,
-                    self.args["init_epochs"],
-                    losses / len(train_loader),
-                    train_acc,
-                    test_acc,
-                )
-            else:
-                info = "Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}".format(
-                    self._cur_task,
-                    epoch + 1,
-                    self.args["init_epochs"],
-                    losses / len(train_loader),
-                    train_acc,
-                )
-
-            prog_bar.set_description(info)
-            logging.info(info)
-        
-        self._network.eval()
-        y_pred, y_true = [], []
-        for _, (_, inputs, targets) in enumerate(test_loader):
-            inputs = inputs.to(self._device, non_blocking=True)
+        initial = self._cur_task == 0
+        lr = float(self.args['init_lr'] if initial else self.args['lr'])
+        epochs = int(self.args['init_epochs'] if initial else self.args['boosting_epochs'])
+        wd = float(self.args['init_weight_decay'] if initial else self.args['weight_decay'])
+        optimizer = optim.SGD(filter(lambda p: p.requires_grad, self._network.parameters()),
+                              lr=lr, momentum=0.9, weight_decay=wd)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+        if not initial and self.oofc == 'az':
             with torch.no_grad():
-                outputs = self._network(inputs)["logits"]
-            predicts = torch.topk(
-                outputs, k=self.topk, dim=1, largest=True, sorted=True
-            )[1]
-            y_pred.append(predicts.cpu().numpy())
-            y_true.append(targets.cpu().numpy())
-        y_pred = np.concatenate(y_pred)
-        y_true = np.concatenate(y_true)
-        cnn_accy = self._evaluate(y_pred, y_true)
-        y_true = np.array(y_true)
-        y_pred = np.array(y_pred.T[0])
-        macro_precision = precision_score(y_true, y_pred, average='macro', zero_division=0)  
-        print('Macro precision', round(macro_precision * 100, 2), '%')  
-        
-        macro_recall = recall_score(y_true, y_pred, average='macro')  
-        print('Macro recall', round(macro_recall * 100, 2), '%')  
-        
-        macro_f1 = f1_score(y_true, y_pred, average='macro')  
-        print('Macro f1-score', round(macro_f1 * 100, 2), '%') 
+                self._network.fc.weight[self._known_classes:, :self._network.out_dim].zero_()
+        with self._profile_phase('initial_training' if initial else 'incremental_training'):
+            if initial and self.args.get('gap_initial_ref'):
+                restore_initial(self,train_loader,epochs)
+            else:
+                self._run_epochs(train_loader, optimizer, scheduler, epochs,
+                                 'initial' if initial else 'incremental')
+        if initial:
+            if self._teacher_mode in ('both', 'prev_segmented'):
+                with self._profile_phase('base_teacher_snapshot'):
+                    self._basenet = self._network.copy().freeze()
+            return
+        callback = self.args.get('stage_callback')
+        if callback is not None:
+            callback(self, test_loader, 'preprune')
+        # The fine-tune switch is independent of pruning, including P01.
+        if (self._prune and self._prune_amount > 0) or (self._prune_retrain and self._prune_epochs > 0):
+            with self._profile_phase('pruning_and_finetuning'):
+                self._prune_network(train_loader, test_loader, optimizer, scheduler)
 
-        total_mem = 0
-        for i in range(torch.cuda.device_count()):
-            mem = torch.cuda.memory_reserved(i) / 1024 / 1024 / 1024
-            total_mem += mem
-        info = f"before prune net the GPU memory allocated: {total_mem:.2f} GB"
-        logging.info(info)
-
-    def _update_representation(self, train_loader, test_loader, optimizer, scheduler):
-        
-        prog_bar = tqdm(range(self.args["boosting_epochs"]))
-        for _, epoch in enumerate(prog_bar):
+    def _run_epochs(self, loader, optimizer, scheduler, epochs, phase):
+        for epoch in range(epochs):
             self.train()
-            losses = 0.0
-            losses_clf = 0.0
-            losses_kd = 0.0
-            correct, total = 0, 0
-
-            
-
-            self.lamda = self._init_classes /self._known_classes
-            # self.lamda = 0.5
-            for i, (_, inputs, targets) in enumerate(train_loader):
-                
-                inputs, targets = inputs.to(
-                    self._device, non_blocking=True
-                ), targets.to(self._device, non_blocking=True)
-
-                outputs = self._network(inputs)                
-                logits, old_logits, = (
-                    outputs["logits"],
-                    outputs["old_logits"].detach()
-                )
-
-                features = outputs["IB_features"].detach()
-                base_logits = self._basenet(inputs)["logits"]
-                effective_num = 1.0 - np.power(self.beta, self.cls_num_list)
-                self.per_cls_weights = (1.0 - self.beta) / np.array(effective_num)      
-                self.per_cls_weights = self.per_cls_weights / np.sum(self.per_cls_weights) * len(self.cls_num_list)
-                self.per_cls_weights = torch.FloatTensor(self.per_cls_weights).to(self._device)
-                criterion_ib = IB_FocalLoss(weight=self.per_cls_weights, alpha=1000, gamma=1).to(self._device)
-                loss_clf = criterion_ib(logits,targets,features,self._total_classes)
-
-                loss_kd = self.lamda * _KD_loss(logits[:,:self._init_classes], base_logits, self.args["T"]) + (1 - self.lamda) * _KD_loss(logits[:,self._init_classes:self._known_classes], old_logits[:,self._init_classes:], self.args["T"])   
-                loss = (1 - self._known_classes / self._total_classes ) * loss_clf +  (self._known_classes / self._total_classes) * loss_kd 
-                optimizer.zero_grad()
+            start = time.perf_counter()
+            lr = float(optimizer.param_groups[0]['lr'])
+            total_loss = clf_sum = kd_sum = 0.0
+            correct = total = 0
+            if phase == 'incremental':
+                self.lamda = self._compute_lambda()
+                if epoch == 0:
+                    self._lambda_trace.append(dict(task=self._cur_task, value=self.lamda))
+            track=Tracker(self,phase,epoch)
+            for slot, inputs, targets in (self._gap_cache.batches(loader,phase,epoch) if self._gap_cache else loader):
+                inputs = inputs.to(self._device, non_blocking=True)
+                targets = targets.to(self._device, non_blocking=True)
+                outputs = (self._gap_cache.forward(slot,inputs) if self._gap_cache else self._network(inputs))
+                logits = outputs['logits']
+                features = outputs['IB_features'].detach()
+                loss_clf = self._clf_loss_fn(logits, targets, features)
+                loss_kd = logits.sum() * 0.0
+                if phase == 'incremental':
+                    with torch.no_grad():
+                        base_logits = (self._gap_cache.base_scores(self._basenet,outputs,inputs)
+                                       if self._teacher_mode=='both' else None)
+                    loss_kd = self._compute_kd_loss(logits, outputs['old_logits'].detach(), base_logits)
+                    if self._ce_weight_mode == 'equal':
+                        loss = loss_clf + loss_kd
+                    else:
+                        ratio = self._known_classes / self._total_classes
+                        loss = (1.0 - ratio) * loss_clf + ratio * loss_kd
+                elif phase=='finetune' and self.args['gap_mode']!='off':
+                    base_logits=self._gap_cache.base_scores(self._basenet,outputs,inputs)
+                    loss=track.add(self,outputs,targets,base_logits,loss_clf)
+                else:
+                    loss = loss_clf
+                if not torch.isfinite(loss):
+                    raise FloatingPointError('Non-finite loss at task %d %s epoch %d' %
+                                             (self._cur_task, phase, epoch + 1))
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                if self.oofc == "az":
-                    for i, p in enumerate(self._network_module_ptr.fc.parameters()):
-                        if i == 0:
-                            p.grad.data[
-                                self._known_classes :,
-                                : self._network_module_ptr.out_dim,
-                            ] = torch.tensor(0.0)
-                elif self.oofc != "ft":
-                    assert 0, "not implemented"
+                if phase == 'incremental' and self.oofc == 'az':
+                    self._network.fc.weight.grad[self._known_classes:, :self._network.out_dim].zero_()
                 optimizer.step()
-                losses += loss.item()
-
-                losses_clf += loss_clf.item()
-
-                losses_kd += loss_kd.item()
-                _, preds = torch.max(logits, dim=1)
-                correct += preds.eq(targets.expand_as(preds)).cpu().sum()
+                total_loss += float(loss.detach())
+                clf_sum += float(loss_clf.detach())
+                kd_sum += float(loss_kd.detach())
+                correct += int((logits.argmax(1) == targets).sum())
                 total += len(targets)
             scheduler.step()
-            train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            if epoch % 5 == 0:
-                test_acc = self._compute_accuracy(self._network, test_loader)
-                info = "Task {}, Epoch {}/{} => Loss {:.3f}, Loss_clf {:.3f}, Loss_kd {:.3f},Train_accy {:.2f}, Test_accy {:.2f}".format(
-                    self._cur_task,
-                    epoch + 1,
-                    self.args["boosting_epochs"],
-                    losses / len(train_loader),
-                    losses_clf / len(train_loader),
-                    losses_kd / len(train_loader),
-                    train_acc,
-                    test_acc,
-                )
-            else:
-                info = "Task {}, Epoch {}/{} => Loss {:.3f},Loss_clf {:.3f}, Loss_kd {:.3f}, Train_accy {:.2f}".format(
-                    self._cur_task,
-                    epoch + 1,
-                    self.args["boosting_epochs"],
-                    losses / len(train_loader),
-                    losses_clf / len(train_loader),
-                    losses_kd / len(train_loader),
-                    train_acc,
-                )
-            prog_bar.set_description(info)
-        logging.info(info)
-       
+            rec = dict(task=self._cur_task, phase=phase, epoch=epoch + 1,
+                       lr=lr, lr_next=float(optimizer.param_groups[0]['lr']),
+                       lambda_value=self.lamda if phase == 'incremental' else None,
+                       loss=total_loss / len(loader), class_loss=clf_sum / len(loader),
+                       kd_loss=kd_sum / len(loader), train_accuracy=100 * correct / total,
+                       seconds=time.perf_counter() - start)
+            track.finish(rec,self.args)
+            if self._gap_cache and self._gap_cache.use_views:
+                rec['view_verified_cumulative']=self._gap_cache.verified
+            self._epoch_records.append(rec)
+            logging.info('EPOCH_METRICS %s', json.dumps(rec, allow_nan=False))
 
-        self._network.eval()
-        y_pred, y_true = [], []
-        for _, (_, inputs, targets) in enumerate(test_loader):
-            inputs = inputs.to(self._device, non_blocking=True)
-            with torch.no_grad():
-                outputs = self._network(inputs)["logits"]
-            predicts = torch.topk(
-                outputs, k=self.topk, dim=1, largest=True, sorted=True
-            )[1]
-            y_pred.append(predicts.cpu().numpy())
-            y_true.append(targets.cpu().numpy())
-        y_pred = np.concatenate(y_pred)
-        y_true = np.concatenate(y_true)
-        
-        cnn_accy = self._evaluate(y_pred, y_true)
-        y_true = np.array(y_true)
-        y_pred = np.array(y_pred.T[0])
+    def _compute_lambda(self):
+        n = self._init_classes
+        a = max(self._known_classes - n, 0)
+        reference = n / (n + a)
+        # For an empty or single-class previous-new segment, keep M0 behaviour.
+        # a excludes current new classes: total-known is the WRONG quantity.
+        if a <= 1 or self._lambda_mode == 'adaptive':
+            return float(reference)
+        if self._lambda_mode == 'fixed':
+            return self._lambda_fixed
+        return float(math.exp(-self._lambda_kappa * a / n))
 
-        cm = confusion_matrix(y_true, y_pred, labels=np.arange(self._total_classes))
-       
-        cmn = cm.astype("float") / cm.sum(axis=1)[:, np.newaxis]
+    def _compute_kd_loss(self, logits, old_logits, base_logits):
+        n, k = self._init_classes, self._known_classes
+        T = float(self.args.get('T', 2))
+        mode = self._teacher_mode
+        if mode == 'none':
+            return logits.sum() * 0.0
+        if mode == 'base_only':
+            return _KD_loss(logits[:, :n], base_logits, T, self._kd_t2)
+        if mode == 'prev_only':
+            return _KD_loss(logits[:, :k], old_logits[:, :k], T, self._kd_t2)
+        teacher_base = old_logits[:, :n] if mode == 'prev_segmented' else base_logits
+        kd_base = _KD_loss(logits[:, :n], teacher_base, T, self._kd_t2)
+        kd_prev = _KD_loss(logits[:, n:k], old_logits[:, n:k], T, self._kd_t2)
+        return self.lamda * kd_base + (1.0 - self.lamda) * kd_prev
 
-        fig, ax = plt.subplots(figsize=(12, 10))  
-        sns.heatmap(cmn, annot=False, cmap='rainbow', ax=ax)  # 使用自定义的colormap
-
-        ax.set_xticks(np.arange(0, self._total_classes+1, 5))
-        ax.set_yticks(np.arange(0, self._total_classes+1, 5))
-
-        ax.set_xticklabels(np.arange(0, self._total_classes+1, 5))
-        ax.set_yticklabels(np.arange(0, self._total_classes+1, 5))
-
-
-        ax.set_xlabel("Predicted labels", fontsize=18)
-        ax.set_ylabel("True labels", fontsize=18)
-        ax.set_title("Confusion Matrix", fontsize=18)
-        plt.savefig("XXXX_confusion_matrix.png")
-        plt.close()
-
-    
-
-        print('------Macro------')
-        macro_precision = precision_score(y_true, y_pred, average='macro', zero_division=0)  
-        print('Macro precision', round(macro_precision * 100, 2), '%')  
-        
-        macro_recall = recall_score(y_true, y_pred, average='macro')  
-        print('Macro recall', round(macro_recall * 100, 2), '%')  
-        
-        macro_f1 = f1_score(y_true, y_pred, average='macro')  
-        print('Macro f1-score', round(macro_f1 * 100, 2), '%') 
-        logging.info("CNN top1 curve: {}".format(cnn_accy["top1"]))
-        logging.info("CNN top5 curve: {}".format(cnn_accy["top5"]))
-    
     def _prune_network(self, train_loader, test_loader, optimizer, scheduler):
-        """
-        Prunes the network and fine-tunes it afterwards.
-        """
-        
-        parameters_to_prune = []
-        for name , module in self._network.convnets[-1].named_modules():
-            if isinstance(module, nn.Conv2d):
-                parameters_to_prune.append((module, 'weight'))
-                
-        
-        prune.global_unstructured(
-            parameters_to_prune,
-            pruning_method=prune.L1Unstructured,
-            amount=0.2,
-        )
-        
-        # # 移除剪枝过程中添加的重参数化模块，使模型更加紧凑
-        for module in parameters_to_prune:
-            if isinstance(module, nn.Conv2d):
-                prune.remove(module, 'weight')
-            
+        target = self._network.convnets if self._prune_scope == 'all' else self._network.convnets[-1]
+        targets = [(m, 'weight') for m in target.modules() if isinstance(m, nn.Conv2d)]
+        amount = self._prune_amount if self._prune else 0.0
+        before = self.count_nonzero_parameters(self._network)
+        masked = amount > 0 and bool(targets)
+        if amount > 0 and not targets:
+            raise ValueError('Pruning requested but no convolutional weights found')
+        if masked:
+            prune.global_unstructured(targets, pruning_method=prune.L1Unstructured, amount=amount)
+        try:
+            if self._prune_retrain and self._prune_epochs > 0:
+                # Preserve the reference momentum state, restart the zero LR.
+                for group in optimizer.param_groups:
+                    group['lr'] = group['initial_lr'] = float(self.args['lr'])
+                scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self._prune_epochs)
+                self._run_epochs(train_loader, optimizer, scheduler, self._prune_epochs, 'finetune')
+        finally:
+            # Removing masks before fine-tuning lets pruned positions regrow.
+            if masked:
+                for module, name in targets:
+                    prune.remove(module, name)
+        after = self.count_nonzero_parameters(self._network)
+        total = sum(p.numel() for p in self._network.parameters())
+        rec = dict(task=self._cur_task, scope=self._prune_scope, requested_amount=amount,
+                   finetune_epochs=self._prune_epochs if self._prune_retrain else 0,
+                   parameters_total=total, nonzero_before=before, nonzero_after=after,
+                   all_parameter_sparsity=1 - after / max(total, 1),
+                   conv_sparsity=self.count_sparsity(self._network, p=False) / 100)
+        self._prune_records.append(rec)
+        logging.info('PRUNING_METRICS %s', json.dumps(rec, allow_nan=False))
 
-        # 打印剪枝后的模型参数量
-        # Print the number of model parameters after pruning
+    def _clf_loss_fn(self, logits, targets, features=None):
+        if self._clf_loss == 'ce':
+            return F.cross_entropy(logits, targets)
+        if self._clf_loss == 'weighted_ce':
+            return F.cross_entropy(logits, targets, weight=self.per_cls_weights)
+        return IB_FocalLoss(weight=self.per_cls_weights, alpha=1000, gamma=1).to(self._device)(
+            logits, targets, features, self._total_classes)
 
-        # 统计非零参数  
-        # Statistical non-zero parameters
-        total_nonzero_params = 0  
-        for module in self._network.modules():  
-            if isinstance(module, nn.Conv2d):  
-                weight = module.weight.data  
-                total_nonzero_params += weight.nonzero().size(0)  
-        
-        print(f"Total non-zero parameters after pruning: {total_nonzero_params}")
+    @contextmanager
+    def _profile_phase(self, phase):
+        device = torch.device(self._device)
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        process = psutil.Process()
+        stop = threading.Event()
+        peak_rss = [0]
+        def sample():
+            while not stop.is_set():
+                try:
+                    rss = process.memory_info().rss
+                    for child in process.children(recursive=True):
+                        try:
+                            rss += child.memory_info().rss
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
+                    peak_rss[0] = max(peak_rss[0], rss)
+                except psutil.Error:
+                    pass
+                stop.wait(0.05)
+        worker = threading.Thread(target=sample, daemon=True)
+        worker.start()
+        started = time.perf_counter()
+        succeeded = False
+        try:
+            yield
+            succeeded = True
+        finally:
+            if device.type == 'cuda':
+                torch.cuda.synchronize(device)
+            stop.set()
+            worker.join(timeout=2)
+            rec = dict(task=self._cur_task, phase=phase, seconds=time.perf_counter() - started,
+                       cpu_rss_peak_bytes_including_children=peak_rss[0], completed=succeeded,
+                       gpu_peak_allocated_bytes=(torch.cuda.max_memory_allocated(device)
+                                                 if device.type == 'cuda' else 0),
+                       gpu_peak_reserved_bytes=(torch.cuda.max_memory_reserved(device)
+                                                if device.type == 'cuda' else 0))
+            self._phase_profiles.append(rec)
+            logging.info('PHASE_PROFILE %s', json.dumps(rec, allow_nan=False))
 
+    @staticmethod
+    def count_sparsity(model, p=True):
+        weights = [m.weight for m in model.modules() if isinstance(m, nn.Conv2d)]
+        total = sum(w.numel() for w in weights)
+        nonzero = sum(int(torch.count_nonzero(w)) for w in weights)
+        return 100 * (1 - nonzero / total) if total else 0.0
 
-        prog_bar = tqdm(range(self.args["prune_epochs"]))
-        for _, epoch in enumerate(prog_bar):
-            self.train()
-            losses = 0.0
-            correct, total = 0, 0
-
-            for i, (_, inputs, targets) in enumerate(train_loader):
-                inputs, targets = inputs.to(
-                    self._device, non_blocking=True
-                ), targets.to(self._device, non_blocking=True)
-                outputs = self._network(inputs)
-                logits,features = outputs["logits"],outputs["IB_features"].detach()
-                effective_num = 1.0 - np.power(self.beta, self.cls_num_list)
-                self.per_cls_weights = (1.0 - self.beta) / np.array(effective_num)
-                self.per_cls_weights = self.per_cls_weights / np.sum(self.per_cls_weights) * len(self.cls_num_list)
-                self.per_cls_weights = torch.FloatTensor(self.per_cls_weights).to(self._device)
-                criterion_ib = IB_FocalLoss(weight=self.per_cls_weights, alpha=1000, gamma=1).to(self._device)
-                loss = criterion_ib(logits,targets,features,self._total_classes)
-                losses += loss.item()
-                _, preds = torch.max(logits, dim=1)
-                total += len(targets)
-
-                correct += preds.eq(targets.expand_as(preds)).cpu().sum()
-                optimizer.zero_grad()
-
-                loss.backward()
-                optimizer.step()
-            scheduler.step()
-            train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            
-            if epoch % 5 == 0:
-                test_acc = self._compute_accuracy(self._network, test_loader)
-                info = "prune Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}, Test_accy {:.2f}".format(
-                    self._cur_task,
-                    epoch + 1,
-                    self.args["prune_epochs"],
-                    losses / len(train_loader),
-                    train_acc,
-                    test_acc,
-                )
-            else:
-                info = "prune Task {}, Epoch {}/{} => Loss {:.3f}, Train_accy {:.2f}".format(
-                    self._cur_task,
-                    epoch + 1,
-                    self.args["prune_epochs"],
-                    losses / len(train_loader),
-                    train_acc,
-                )
-            prog_bar.set_description(info)
-            logging.info(info)
-
-        self._network.eval()
-        y_pred, y_true = [], []
-        for _, (_, inputs, targets) in enumerate(test_loader):
-            inputs = inputs.to(self._device, non_blocking=True)
-            with torch.no_grad():
-                outputs = self._network(inputs)["logits"]
-            predicts = torch.topk(
-                outputs, k=self.topk, dim=1, largest=True, sorted=True
-            )[1]
-            y_pred.append(predicts.cpu().numpy())
-            y_true.append(targets.cpu().numpy())
-        y_pred = np.concatenate(y_pred)
-        y_true = np.concatenate(y_true)
-
-        cnn_accy = self._evaluate(y_pred, y_true)
-        y_true = np.array(y_true)
-        y_pred = np.array(y_pred.T[0])
-
-        cm = confusion_matrix(y_true, y_pred, labels=np.arange(self._total_classes))
-       
-        cmn = cm.astype("float") / cm.sum(axis=1)[:, np.newaxis]
-
-        fig, ax = plt.subplots(figsize=(12, 10))  
-        sns.heatmap(cmn, annot=False, cmap='rainbow', ax=ax)  # 使用自定义的colormap
-
-        ax.set_xticks(np.arange(0, self._total_classes+1, 5))
-        ax.set_yticks(np.arange(0, self._total_classes+1, 5))
-
-        ax.set_xticklabels(np.arange(0, self._total_classes+1, 5))
-        ax.set_yticklabels(np.arange(0, self._total_classes+1, 5))
+    @staticmethod
+    def count_nonzero_parameters(model):
+        return sum(int(torch.count_nonzero(p)) for p in model.parameters())
 
 
-        ax.set_xlabel("Predicted labels", fontsize=18)
-        ax.set_ylabel("True labels", fontsize=18)
-        ax.set_title("Confusion Matrix", fontsize=18)
-        plt.savefig("XXXX_confusion_matrix.png")
-        plt.close()
-
-    
-
-        print('------Macro------')
-        macro_precision = precision_score(y_true, y_pred, average='macro', zero_division=0)  
-        print('Macro precision', round(macro_precision * 100, 2), '%')  
-        
-        macro_recall = recall_score(y_true, y_pred, average='macro')  
-        print('Macro recall', round(macro_recall * 100, 2), '%')  
-        
-        macro_f1 = f1_score(y_true, y_pred, average='macro')  
-        print('Macro f1-score', round(macro_f1 * 100, 2), '%') 
-        logging.info("CNN top1 curve: {}".format(cnn_accy["top1"]))
-        logging.info("CNN top5 curve: {}".format(cnn_accy["top5"]))
-        
-     
-
-    @property
-    def samples_old_class(self):
-        if self._fixed_memory:
-            return self._memory_per_class
-        else:
-            assert self._total_classes != 0, "Total classes is 0"
-            return self._memory_size // self._known_classes
-
-    def count_sparsity(self,model: torch.nn.Module, p=True):
-        sum_zeros_num = 0
-        sum_weights_num = 0
-        for name, module in model.named_modules():
-            if isinstance(module, torch.nn.Conv2d):
-                zeros_elements = torch.sum(torch.eq(module.weight, 0)).item()
-                weights_elements = module.weight.numel()
-
-                sum_zeros_num += zeros_elements
-                sum_weights_num += weights_elements
-                if p is True:
-                    print("Sparsity in {}.weights {:.2f}%".format(name, 100 * zeros_elements / weights_elements))
-        print("Global sparsity: {:.2f}%".format(100 * sum_zeros_num / sum_weights_num))
-        return 100 * sum_zeros_num / sum_weights_num
-
-    def count_nonzero_parameters(self,model):
-        total_params = 0
-        for param in model.parameters():
-            total_params += torch.count_nonzero(param)
-        return total_params.item()
-
-            
-
-def _KD_loss(pred, soft, T):
-    pred = torch.log_softmax(pred / T, dim=1)
-    soft = torch.softmax(soft / T, dim=1)
-    return -1 * torch.mul(soft, pred).sum() / pred.shape[0]
-
-
+def _KD_loss(pred, soft, T, t2=False):
+    """Teacher/student cross-entropy, normalised independently within the slice."""
+    if pred.ndim != 2:
+        raise ValueError('KD logits must be a matrix')
+    if pred.size(1) == 0:
+        return pred.sum() * 0.0
+    if soft is None or pred.shape != soft.shape:
+        raise ValueError('Teacher and student KD slices must have identical shape')
+    if T <= 0:
+        raise ValueError('KD temperature must be positive')
+    teacher = F.softmax(soft.detach() / T, dim=1)
+    student = F.log_softmax(pred / T, dim=1)
+    loss = -(teacher * student).sum(1).mean()
+    return loss * T * T if t2 else loss

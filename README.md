@@ -1,10 +1,10 @@
-# KinDroid: A Self-Adaptive Incremental Learning to Combat Concept Drift of Android Malware Families
+# KinDroid: Multi-Teacher Distillation for Class-Incremental Android Malware Family Classification
 
 ## Introduction
 
-The growing prevalence of Android malware highlights the critical need for effective classification and identification to ensure security. However, the emergence of new malware families introduces changes in malware characteristics, posing significant challenges for existing models in identifying new threats—a phenomenon known as concept drift. Current solutions often rely on full model retraining to address this issue, which is both time-intensive and dependent on large quantities of labeled data. To tackle these challenges, we propose KinDroid, a novel framework that leverages adaptive multi-teacher knowledge distillation for the incremental classification of Android malware families. KinDroid dynamically expands model representations, enabling accurate classification of known families while efficiently learning new families using only a small number of samples. The framework mitigates potential redundancy during dynamic model expansion by freezing previous representations, introducing new feature dimensions, and applying model pruning after completing the knowledge distillation process. We conduct rigorous evaluations of KinDroid on three datasets. After completing 10 incremental tasks, KinDroid achieves average accuracies of 99.79\%, 77.23\%, and 72.80\%, significantly outperforming state-of-the-art methods. The experimental results indicate that KinDroid successfully retains knowledge of previous categories while effectively learning new malware families, reducing the impact of concept drift.
+KinDroid learns new Android malware families while retaining the ability to recognize earlier ones. It uses grayscale images derived from Android packages. At each update, KinDroid freezes existing feature branches and adds a new one. The initial model provides a fixed reference for the original families. The previous model teaches the families introduced in earlier updates. After pruning, KinDroid fine-tunes the new branch on pairs of easily confused new and replayed samples.
 
-
+Over the initial task and ten updates, KinDroid achieved mean accuracies of 86.93% on AMD, 73.93% on VirusShareImg and 70.67% on VirusShareYearsImg across three training seeds.
 
 ![](framwork.png)
 
@@ -12,24 +12,38 @@ The growing prevalence of Android malware highlights the critical need for effec
 
 ### Run experiment
 
-
-1. Edit the [MODEL NAME].json file for global settings.
-2. Edit the hyperparameters in the corresponding  [MODEL NAME].py file (e.g., models/kindroid.py).
-3. Run： python main.py --config=./exps/[MODEL NAME].json.  To run our method  python main.py --config=./exps/kindroid.json.
-
+1. Use Python 3.10–3.12. Install a matching PyTorch and torchvision pair for your GPU, then run `pip install -r requirements.txt`.
+2. Select a configuration in `exps/` (`kindroid.json`, `replay.json`, `icarl.json`, `bic.json` or `foster.json`).
+3. Place the image archives as described below and run `python main.py --config=./exps/kindroid.json` from the repository root.
 
 ### Datasets
 
-There are three Android malware datasets: one is a widely used Android malware family dataset (AMD), and the other two are based on VirusShare datasets (VirusShareImg and VirusShareYearsImg). The datasets can be accessed [**here**](https://drive.google.com/drive/folders/1zRYfso7YJlm8SooZtosUkVHpsZw5ICr_?usp=drive_link).
+Download the images for the setting you want to run. Choose **one source per row** from the [revised release](https://drive.google.com/drive/folders/1iuqS1_Pr6x3AMA0KPXmhqvWiUuods_k6) or the [original archives](https://drive.google.com/drive/folders/1zRYfso7YJlm8SooZtosUkVHpsZw5ICr_?usp=drive_link). Both use the same evaluation split. Place the ZIP files in `data/` without extracting them, or pass their directory with `--data-root PATH`.
 
+| Setting | `--dataset` | Revised images | Original images | Train | Test |
+| --- | --- | --- | --- | ---: | ---: |
+| AMD | `amd` | [ZIP](https://drive.google.com/file/d/11LC_qE96wSfU8OXiVik7PTbcbgU12lYi/view?usp=sharing) | [`AMD.zip`](https://drive.google.com/file/d/15YIa6zYU_R8IcMlf3p4gB7Ln0qc6e1nQ/view?usp=sharing) | 18,067 | 3,456 |
+| VirusShareImg | `vs` | [Part 1](https://drive.google.com/file/d/1RiFtM_BoYTkZLXF5PIWpTqaeriJHfZgI/view?usp=sharing) + [Part 2](https://drive.google.com/file/d/1Aw0MevDQgA5FanUIltkTRD5_14qtzOXS/view?usp=sharing) | [`Virusshare.zip`](https://drive.google.com/file/d/1KsmJB6l5swMgZuw1GunXrfJcAI7gtkb_/view?usp=sharing) | 44,418 | 9,718 |
+| VirusShareYearsImg | `years` | [ZIP](https://drive.google.com/file/d/1puzbxRoSpOe2nPcg9ypEsoKddnYZeNza/view?usp=sharing) | [`Virusshareyear.zip`](https://drive.google.com/file/d/1oqcyqo8ke0TU9KJbPrGbjzNjPU3RCEJX/view?usp=sharing) | 20,865 | 9,770 |
 
-**Virusshare.zip** is the **VirusShareImg** dataset, and **Virusshareyear.zip** is the **VirusShareYearsImg** dataset.
+**VirusShareImg** spans two ZIP files in the revised release. Keep both ZIP files in the same directory with their original names. The loader reads them together and assigns each image to training or testing using the manifest.
 
+The loader verifies the required PNGs against the revised manifests and uses fixed family orders from [`resources/splits/`](resources/splits/). Folder names in the original archives only identify storage locations. The two VirusShare settings reuse images and are evaluated separately.
+
+For independent verification, download the [split manifests and family orders](https://drive.google.com/file/d/1IAznzOI6jgF-XfmBfFidCWbr7wG72E8m/view?usp=sharing) or the [SHA-256 checksums](https://drive.google.com/file/d/1MXdKvpreeFfNHJmbYA0Sw6JZ9KDy0j2z/view?usp=sharing). The repository already includes the splits needed for training.
 
 ### Run
-Before proceeding with the experiment, set up how the dataset is loaded in utils/data_manager.py:
 
-In the **_setup_data** method, see the comment.
+The default KinDroid run uses VirusShareYearsImg, training seed 1993 and GPU 0. To compare the five methods, select the same dataset and seeds for each configuration.
+
+```bash
+python main.py --config=./exps/kindroid.json
+python main.py --config=./exps/kindroid.json --dataset vs --seed 1993 1994 1995
+```
+
+Add `--verify-only` to check the selected dataset without training. For a quick installation test using 36 AMD images, run `python main.py --config=./exps/kindroid.json --smoke --device cpu`. Full runs save per-stage reports, predictions and checkpoints under `runs/`. Use `--output-root PATH` to change the destination.
+
+The default training protocol uses paired fine-tuning. For the teacher and weighting comparisons, add `--control prev_targets` or `--control fixed_weight`. The replay-budget and pruning controls use the `per_image` reference. Run `python main.py --help` for the available settings.
 
 ### Acknowledgments
 This work is based on [**PyCIL**](https://github.com/G-U-N/PyCIL).
